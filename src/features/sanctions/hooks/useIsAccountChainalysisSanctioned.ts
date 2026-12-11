@@ -33,14 +33,21 @@ const ORACLE_ABI = [
 const DEFAULT_ORACLE_ADDRESS = '0x40C57923924B5c5c5455c48D93317139ADDaC8fb';
 const SANCTIONS_API_TIMEOUT_MS = 5_000;
 
-function resolveOracleAddress(): `0x${string}` {
-  const custom = (process.env.NEXT_PUBLIC_SANCTIONS_ORACLE_ADDRESS || '').trim();
-  return isAddress(custom) ? custom : DEFAULT_ORACLE_ADDRESS;
+const customOracle = (process.env.NEXT_PUBLIC_SANCTIONS_ORACLE_ADDRESS || '').trim();
+const hasInvalidOracleOverride = Boolean(customOracle) && !isAddress(customOracle);
+if (hasInvalidOracleOverride) {
+  console.error(
+    'Invalid NEXT_PUBLIC_SANCTIONS_ORACLE_ADDRESS; failing closed instead of querying the default oracle.',
+  );
 }
+const ORACLE_ADDRESS: `0x${string}` = isAddress(customOracle)
+  ? customOracle
+  : DEFAULT_ORACLE_ADDRESS;
 
 export async function fetchSanctionsApiStatus(
   address: string,
   apiUrl: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   let base: URL;
   try {
@@ -59,10 +66,16 @@ export async function fetchSanctionsApiStatus(
   endpoint.searchParams.set('only', 'sanctions');
 
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), SANCTIONS_API_TIMEOUT_MS);
   try {
     const res = await fetch(endpoint.toString(), {
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`Sanctions API HTTP ${res.status}`);
@@ -78,6 +91,7 @@ export async function fetchSanctionsApiStatus(
     throw new Error('Sanctions API returned unrecognized status');
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -89,9 +103,10 @@ export function useIsAccountChainalysisSanctioned() {
 
   const apiCheck = useQuery({
     queryKey: ['sanctionsApiCheck', apiUrl, validAddress],
-    queryFn: () => fetchSanctionsApiStatus(validAddress!, apiUrl),
+    queryFn: ({ signal }) => fetchSanctionsApiStatus(validAddress!, apiUrl, signal),
     enabled: Boolean(apiUrl && validAddress),
-    staleTime: 60_000,
+    staleTime: 5 * 60 * 1000,
+    refetchInterval: 5 * 60 * 1000,
     retry: false,
   });
 
@@ -100,10 +115,12 @@ export function useIsAccountChainalysisSanctioned() {
     functionName: 'isSanctioned',
     args: [validAddress ?? '0x'],
     chainId: 1,
-    address: resolveOracleAddress(),
-    query: { enabled: !apiUrl && Boolean(validAddress) },
+    address: ORACLE_ADDRESS,
+    query: { enabled: !apiUrl && !hasInvalidOracleOverride && Boolean(validAddress) },
   });
 
-  if (apiUrl) return Boolean(apiCheck.data);
+  if (!validAddress) return false;
+  if (apiUrl) return apiCheck.data !== false;
+  if (hasInvalidOracleOverride) return true;
   return !!sanctioned.data;
 }
